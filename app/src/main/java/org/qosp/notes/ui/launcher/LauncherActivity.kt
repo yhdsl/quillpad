@@ -57,7 +57,9 @@ class LauncherActivity : ComponentActivity() {
     }
 
     private fun proceedToMainActivity() {
-        val intent = Intent(this, MainActivity::class.java)
+        // change: begin - distinguish app-icon launches from widget and share entry points.
+        val intent = Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN)
+        // change: end
         startActivity(intent)
         finish() // Finish LauncherActivity after starting MainActivity
     }

@@ -4,6 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+// change: begin - report a failed drawer selection write without interrupting navigation.
+import android.util.Log
+// change: end
 import androidx.activity.addCallback
 import androidx.appcompat.widget.AppCompatImageButton
 import androidx.appcompat.widget.AppCompatTextView
@@ -18,12 +21,18 @@ import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+// change: begin - restore the drawer page only when navigation is active.
+import androidx.lifecycle.withResumed
+// change: end
 import androidx.navigation.NavController
 import androidx.navigation.NavDeepLinkBuilder
 import androidx.navigation.fragment.NavHostFragment
 import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.navigateUp
 import kotlinx.coroutines.Dispatchers
+// change: begin - allow user navigation to cancel pending startup restoration.
+import kotlinx.coroutines.Job
+// change: end
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
@@ -37,12 +46,18 @@ import org.qosp.notes.R
 import org.qosp.notes.components.backup.BackupService
 import org.qosp.notes.data.model.Attachment
 import org.qosp.notes.data.model.Notebook
+// change: begin - resolve the current name of a saved notebook.
+import org.qosp.notes.data.repo.NotebookRepository
+// change: end
 import org.qosp.notes.data.sync.core.BackendProvider
 import org.qosp.notes.data.sync.fs.StorageConfig
 import org.qosp.notes.data.sync.fs.toFriendlyString
 import org.qosp.notes.data.sync.nextcloud.NextcloudConfig
 import org.qosp.notes.databinding.ActivityMainBinding
 import org.qosp.notes.preferences.CloudService
+// change: begin - restore the default notebook only when visible.
+import org.qosp.notes.preferences.GroupNotesWithoutNotebook
+// change: end
 import org.qosp.notes.preferences.SortNavdrawerNotebooksMethod
 import org.qosp.notes.ui.attachments.fromUri
 import org.qosp.notes.ui.utils.closeAndThen
@@ -50,6 +65,9 @@ import org.qosp.notes.ui.utils.collect
 import org.qosp.notes.ui.utils.hideKeyboard
 import org.qosp.notes.ui.utils.navigateSafely
 import org.qosp.notes.ui.widget.WidgetUpdateHelper
+// change: begin - handle drawer preference write failures.
+import java.io.IOException
+// change: end
 
 class MainActivity : BaseActivity() {
 
@@ -59,6 +77,11 @@ class MainActivity : BaseActivity() {
     private lateinit var binding: ActivityMainBinding
     private val activityModel: ActivityViewModel by viewModel()
     private val backendProvider by inject<BackendProvider>()
+
+    // change: begin - track restoration and resolve the saved notebook.
+    private val notebookRepository by inject<NotebookRepository>()
+    private var restoreDrawerSelectionJob: Job? = null
+    // change: end
 
     private val topLevelMenu get() = binding.navigationView.menu
     private val notebooksMenu get() = topLevelMenu.findItem(R.id.menu_notebooks).subMenu
@@ -107,6 +130,12 @@ class MainActivity : BaseActivity() {
         WidgetUpdateHelper.updateAllWidgets(this)
         if (intent != null) handleIntent(intent)
 
+        // change: begin - do not replace Android-restored state or an externally requested page.
+        if (savedInstanceState == null && intent?.isLauncherOpen() == true) {
+            restoreDrawerSelectionJob = lifecycleScope.launch { restoreDrawerSelection() }
+        }
+        // change: end
+
         onBackPressedDispatcher.addCallback(this) {
             if (binding.drawer.isDrawerOpen(GravityCompat.START)) {
                 binding.drawer.closeDrawer(GravityCompat.START)
@@ -120,6 +149,9 @@ class MainActivity : BaseActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // change: begin - external requests take precedence.
+        if (!intent.isLauncherOpen()) restoreDrawerSelectionJob?.cancel()
+        // change: end
         handleIntent(intent)
     }
 
@@ -267,11 +299,9 @@ class MainActivity : BaseActivity() {
             WindowInsetsCompat.CONSUMED
         }
 
-        syncSettingsButton.setOnClickListener {
-            binding.drawer.closeAndThen {
-                navController.navigateSafely(R.id.fragment_sync_settings)
-            }
-        }
+        // change: begin - a drawer action takes precedence over pending startup restoration.
+        syncSettingsButton.setOnClickListener { navigateFromDrawer(R.id.fragment_sync_settings) }
+        // change: end
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 backendProvider.syncProvider.collect { backend ->
@@ -333,6 +363,62 @@ class MainActivity : BaseActivity() {
         }
     }
 
+    // change: begin - only an explicit drawer choice updates the saved page, not Back or temporary screens.
+    private fun navigateFromDrawer(destinationId: Int, args: Bundle? = null) {
+        restoreDrawerSelectionJob?.cancel()
+        binding.drawer.closeAndThen {
+            navController.navigateSafely(destinationId, args)
+            val selection = when (destinationId) {
+                R.id.fragment_main -> DRAWER_ALL_NOTES
+                R.id.fragment_archive -> DRAWER_ARCHIVE
+                R.id.fragment_deleted -> DRAWER_TRASH
+                R.id.fragment_notebook -> args?.getLong("notebookId")?.let { id ->
+                    if (id == R.id.nav_default_notebook.toLong()) DRAWER_DEFAULT_NOTEBOOK else "$DRAWER_NOTEBOOK_PREFIX$id"
+                }
+                else -> null
+            }
+            if (selection != null) {
+                lifecycleScope.launch {
+                    try {
+                        preferenceRepository.setLastDrawerSelection(selection)
+                    } catch (e: IOException) {
+                        Log.w("MainActivity", "Could not save the last drawer selection", e)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun Intent.isLauncherOpen() = action == Intent.ACTION_MAIN && data == null && extras?.isEmpty != false
+
+    private suspend fun restoreDrawerSelection() {
+        val selection = preferenceRepository.getLastDrawerSelection() ?: return
+        val (destinationId, args) = when (selection) {
+            DRAWER_ALL_NOTES -> return
+            DRAWER_ARCHIVE -> R.id.fragment_archive to null
+            DRAWER_TRASH -> R.id.fragment_deleted to null
+            DRAWER_DEFAULT_NOTEBOOK -> {
+                if (preferenceRepository.get<GroupNotesWithoutNotebook>().first() != GroupNotesWithoutNotebook.YES) return
+                R.id.fragment_notebook to bundleOf(
+                    "notebookId" to R.id.nav_default_notebook.toLong(),
+                    "notebookName" to getString(R.string.default_notebook),
+                )
+            }
+            else -> {
+                if (!selection.startsWith(DRAWER_NOTEBOOK_PREFIX)) return
+                val notebookId = selection.removePrefix(DRAWER_NOTEBOOK_PREFIX).toLongOrNull() ?: return
+                val notebook = notebookRepository.getById(notebookId).first() ?: return
+                R.id.fragment_notebook to bundleOf("notebookId" to notebook.id, "notebookName" to notebook.name)
+            }
+        }
+        lifecycle.withResumed {
+            if (navController.currentDestination?.id == R.id.fragment_main) {
+                navController.navigateSafely(destinationId, args)
+            }
+        }
+    }
+    // change: end
+
     private fun setupDrawerMenuItems() {
         // Alternative of setupWithNavController(), NavigationUI.java
         // Sets up click listeners for all drawer menu items except from notebooks.
@@ -342,24 +428,24 @@ class MainActivity : BaseActivity() {
                 if (item.itemId !in primaryDestinations + secondaryDestinations) return@forEach
 
                 item.setOnMenuItemClickListener {
-                    binding.drawer.closeAndThen {
-                        navController.navigateSafely(item.itemId)
-                    }
+                    // change: begin - remember supported primary drawer pages.
+                    navigateFromDrawer(item.itemId)
+                    // change: end
                     false // Returning true would cause the menu item to become checked.
                     // We check the menu items only when the destination changes.
                 }
             }
 
         notebooksMenu?.findItem(R.id.nav_default_notebook)?.setOnMenuItemClickListener {
-            binding.drawer.closeAndThen {
-                navController.navigateSafely(
-                    R.id.fragment_notebook,
-                    bundleOf(
-                        "notebookId" to R.id.nav_default_notebook.toLong(),
-                        "notebookName" to getString(R.string.default_notebook),
-                    )
+            // change: begin - remember the default notebook using the same drawer path.
+            navigateFromDrawer(
+                R.id.fragment_notebook,
+                bundleOf(
+                    "notebookId" to R.id.nav_default_notebook.toLong(),
+                    "notebookName" to getString(R.string.default_notebook),
                 )
-            }
+            )
+            // change: end
             false // Returning true would cause the menu item to become checked.
             // We check the menu items only when the destination changes.
         }
@@ -402,15 +488,15 @@ class MainActivity : BaseActivity() {
                         ?.setIcon(R.drawable.ic_notebook)
                         ?.setCheckable(true)
                         ?.setOnMenuItemClickListener {
-                            binding.drawer.closeAndThen {
-                                navController.navigateSafely(
-                                    R.id.fragment_notebook,
-                                    bundleOf(
-                                        "notebookId" to notebook.id,
-                                        "notebookName" to notebook.name,
-                                    )
+                            // change: begin - remember the custom notebook by its database ID.
+                            navigateFromDrawer(
+                                R.id.fragment_notebook,
+                                bundleOf(
+                                    "notebookId" to notebook.id,
+                                    "notebookName" to notebook.name,
                                 )
-                            }
+                            )
+                            // change: end
                             false // Returning true would cause the menu item to become checked.
                             // We check the menu items only when the destination changes.
                         }
@@ -476,4 +562,14 @@ class MainActivity : BaseActivity() {
     fun restoreNotes(backupUri: Uri) {
         BackupService.restoreNotes(this, backupUri)
     }
+
+    // change: begin - use stable values rather than generated Android resource IDs in storage.
+    private companion object {
+        const val DRAWER_ALL_NOTES = "all_notes"
+        const val DRAWER_ARCHIVE = "archive"
+        const val DRAWER_TRASH = "trash"
+        const val DRAWER_DEFAULT_NOTEBOOK = "default_notebook"
+        const val DRAWER_NOTEBOOK_PREFIX = "notebook:"
+    }
+    // change: end
 }

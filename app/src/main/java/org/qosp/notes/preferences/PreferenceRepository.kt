@@ -2,10 +2,20 @@ package org.qosp.notes.preferences
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+// change: begin - persist the drawer selection in DataStore.
+import androidx.datastore.preferences.core.edit
+// change: end
 import androidx.datastore.preferences.core.emptyPreferences
+// change: begin - use a stable string key for the drawer selection.
+import androidx.datastore.preferences.core.stringPreferencesKey
+// change: end
 import com.tfcporciuncula.flow.FlowSharedPreferences
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+// change: begin - filter settings updates and read the drawer selection once on launch.
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+// change: end
 import kotlinx.coroutines.flow.map
 import me.msoul.datastore.EnumPreference
 import me.msoul.datastore.getEnum
@@ -56,7 +66,22 @@ class PreferenceRepository(
                     trustSelfSignedCertificate = prefs.getEnum(),
                 )
             }
+            // change: begin - selecting a drawer page does not change AppPreferences.
+            .distinctUntilChanged()
+            // change: end
     }
+
+    // change: begin - keep the last drawer page separate from user-facing settings.
+    suspend fun getLastDrawerSelection(): String? = try {
+        dataStore.data.first()[LAST_DRAWER_SELECTION]
+    } catch (_: IOException) {
+        null
+    }
+
+    suspend fun setLastDrawerSelection(selection: String) {
+        dataStore.edit { it[LAST_DRAWER_SELECTION] = selection }
+    }
+    // change: end
 
     inline fun <reified T> get(): Flow<T> where T : Enum<T>, T : EnumPreference = dataStore.getEnum()
 
@@ -69,6 +94,9 @@ class PreferenceRepository(
     suspend fun <T> set(preference: T) where T : Enum<T>, T : EnumPreference = dataStore.setEnum(preference)
 
     companion object {
+        // change: begin - preference key for local drawer state.
+        private val LAST_DRAWER_SELECTION = stringPreferencesKey("last_drawer_selection")
+        // change: end
         const val NEXTCLOUD_INSTANCE_URL = "NEXTCLOUD_INSTANCE_URL"
         const val NEXTCLOUD_USERNAME = "NEXTCLOUD_USERNAME"
         const val NEXTCLOUD_PASSWORD = "NEXTCLOUD_PASSWORD"
