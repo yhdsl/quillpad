@@ -1,0 +1,52 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jetbrains
+          java-version: '21'
+          cache: gradle
+
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ORG_GRADLE_PROJECT_storepass: ${{ secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_keyalias: ${{ secrets.KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_keypass: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          : "${KEYSTORE_BASE64:?Missing KEYSTORE_BASE64 secret}"
+          : "${ORG_GRADLE_PROJECT_storepass:?Missing KEYSTORE_PASSWORD secret}"
+          : "${ORG_GRADLE_PROJECT_keyalias:?Missing KEY_ALIAS secret}"
+          : "${ORG_GRADLE_PROJECT_keypass:?Missing KEY_PASSWORD secret}"
+
+          umask 077
+          export ORG_GRADLE_PROJECT_keystore="$RUNNER_TEMP/quillpad-signing.jks"
+          trap 'rm -f -- "$ORG_GRADLE_PROJECT_keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ORG_GRADLE_PROJECT_keystore"
+          unset KEYSTORE_BASE64
+          ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache
+
+      - name: Verify APK signature
+        run: '"$ANDROID_HOME/build-tools/37.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quillpad-signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
